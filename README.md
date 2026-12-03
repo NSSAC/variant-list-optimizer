@@ -58,15 +58,28 @@ Both `vlopt select` and `select_variant_list()` accept a long-format CSV, `.csv.
 
 ## Quick Start: One-Step CLI (`vlopt select`)
 
-### 1. Single-Country / CoV-Spectrum LAPIS CSV (No `fips` Column Required)
+### 1. Fetch Public Counts from CoV-Spectrum LAPIS (`curl`) & Select Watchlist
+You can pull open GenBank/INSDC lineage counts directly into `lapis_counts.csv` via the public CoV-Spectrum LAPIS v2 endpoint (no API key required; returns `date,nextcladePangoLineage,count`) and feed it straight to `vlopt select`:
+
 ```bash
+# Fetch open US (or any country/state, e.g. country=Switzerland or division=Virginia) counts as CSV
+curl -fsSL -G "https://lapis.cov-spectrum.org/open/v2/sample/aggregated" \
+    --data-urlencode "country=USA" \
+    --data-urlencode "dateFrom=2025-01-01" \
+    --data-urlencode "fields=date,nextcladePangoLineage" \
+    --data-urlencode "dataFormat=csv" \
+    -o lapis_counts.csv
+
+# Run Contour-Regularized VLOpt directly on the downloaded CSV (no fips column needed)
 vlopt select \
-    --input lapis_switzerland_counts.csv \
+    --input lapis_counts.csv \
     --max-variants 12 \
     --slot-cost 0.004 \
     --output watchlist.json \
     --folded-csv folded_counts.csv
 ```
+
+*(To pull state/division-resolved counts in a single file, use `fields=date,nextcladePangoLineage,division` and pass `--location Virginia` to `vlopt select`.)*
 
 ### 2. Multi-Region / US State Surveillance Table
 ```bash

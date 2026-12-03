@@ -168,12 +168,38 @@ def fold_counts_to_watchlist(
     data: pd.DataFrame | str | Path,
     selected_variants: Sequence[str],
     *,
+    end_date: str | pd.Timestamp | None = None,
+    trailing_weeks: int | None = None,
+    location: str | Sequence[str] | None = None,
     aliasor: Aliasor | None = None,
     alias_file: str | Path | None = None,
     resolve_recombinants: bool = True,
 ) -> pd.DataFrame:
     """Fold a long-format lineage count table into `selected_variants` + `'other'` via tree NIA."""
     df = _normalize_observation_df(data)
+    if df.empty:
+        return pd.DataFrame(columns=["date", "location", "lineage", "lineage_count"])
+
+    if location is not None:
+        loc_str = (
+            location.strip()
+            if isinstance(location, str)
+            else ",".join(str(x).strip() for x in location if str(x).strip())
+        )
+        if loc_str and loc_str.upper() != "ALL":
+            tokens_lower = {t.lower() for t in _expand_fips_tokens(loc_str)}
+            df = df[df["fips"].str.lower().isin(tokens_lower)].copy()
+
+    if df.empty:
+        return pd.DataFrame(columns=["date", "location", "lineage", "lineage_count"])
+
+    ref_end = min(pd.to_datetime(end_date), df["date"].max()) if end_date is not None else df["date"].max()
+    if end_date is not None:
+        df = df[df["date"] <= ref_end].copy()
+    if trailing_weeks is not None and trailing_weeks > 0 and not df.empty:
+        cutoff = ref_end - pd.Timedelta(weeks=trailing_weeks)
+        df = df[df["date"] >= cutoff].copy()
+
     if df.empty:
         return pd.DataFrame(columns=["date", "location", "lineage", "lineage_count"])
 
@@ -334,6 +360,7 @@ def select_variant_list(
                 "requested_fips": requested_fips_str,
                 "effective_fips": effective_fips_str,
                 "window_sequences": 0.0,
+                "low_surveillance_warning": True,
                 "reason": "no_sequences_in_window",
             },
         )
@@ -457,6 +484,7 @@ def select_variant_list(
         "effective_fips": effective_fips_str,
         "used_fallback_fips": used_fallback,
         "window_sequences": round(win_seqs, 1),
+        "low_surveillance_warning": bool(win_seqs < min_window_sequences),
         "observed_lineages_in_window": len(seen_variants),
         "max_variants": max_variants,
         "returned_variants_count": len(ordered_variants),

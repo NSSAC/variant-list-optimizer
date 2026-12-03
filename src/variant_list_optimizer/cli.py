@@ -42,13 +42,20 @@ def cli():
     help="Optional CSV path to write ancestor-folded counts ([date, location, lineage, lineage_count]) for the selected watchlist.",
 )
 @click.option(
+    "--folded-weeks",
+    type=int,
+    default=26,
+    show_default=True,
+    help="Trailing weeks prior to --end-date included in --folded-csv (set 0 to keep all historical dates).",
+)
+@click.option(
     "-l",
     "--location",
     "--fips-list",
     "location",
     type=str,
     default=None,
-    help="Comma-separated location/FIPS filter (e.g. 'US', '51,24', 'Switzerland'). Defaults to 'US' if present, else pools all rows.",
+    help="Comma-separated location/FIPS filter (e.g. 'US', '51,24', 'Virginia'). Defaults to 'US' if present, else pools all rows.",
 )
 @click.option(
     "--fallback-location",
@@ -62,7 +69,7 @@ def cli():
     type=float,
     default=150.0,
     show_default=True,
-    help="Minimum window sequence count before falling back to --fallback-location.",
+    help="Minimum window sequence count before warning or falling back to --fallback-location.",
 )
 @click.option(
     "--end-date",
@@ -128,6 +135,7 @@ def select_cmd(
     input_file: Path,
     output_file: Path | None,
     folded_csv: Path | None,
+    folded_weeks: int,
     location: str | None,
     fallback_location: str,
     min_sequences: float,
@@ -159,6 +167,19 @@ def select_cmd(
         alias_file=alias_file,
     )
 
+    if res.metadata.get("low_surveillance_warning"):
+        win_n = res.metadata.get("window_sequences", 0.0)
+        s_dt = res.metadata.get("start_date", "?")
+        e_dt = res.metadata.get("end_date", "?")
+        loc_eff = res.metadata.get("effective_fips", "ALL")
+        click.secho(
+            f"WARNING: Low surveillance volume in window [{s_dt}..{e_dt}] for '{loc_eff}' "
+            f"({win_n:.0f} sequences < min_sequences={min_sequences:.0f}). "
+            "Check date coverage or specify an earlier --end-date / broader --location.",
+            fg="yellow",
+            err=True,
+        )
+
     payload = json.dumps(res.to_dict(), indent=2)
     if output_file is not None:
         output_file.parent.mkdir(parents=True, exist_ok=True)
@@ -174,6 +195,9 @@ def select_cmd(
         folded_df = fold_counts_to_watchlist(
             input_file,
             res.variants,
+            end_date=res.metadata.get("end_date"),
+            trailing_weeks=folded_weeks if folded_weeks > 0 else None,
+            location=location,
             alias_file=alias_file,
             resolve_recombinants=resolve_recombinants,
         )

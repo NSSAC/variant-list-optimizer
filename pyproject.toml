@@ -26,10 +26,13 @@ dependencies = [
     "pandera",
     "pyarrow",
     "networkx",
+    "scipy",
     "pango_aliasor @ git+https://github.com/aswarren/pango_aliasor.git",
-    "gurobipy",
-    "h5py"
+    "h5py",
 ]
+
+[project.optional-dependencies]
+gurobi = ["gurobipy"]
 
 [project.urls]
 "Homepage" = "https://github.com/NSSAC/variant-list-optimizer"

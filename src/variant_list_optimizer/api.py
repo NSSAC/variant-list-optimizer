@@ -80,38 +80,135 @@ def filter_collection_date_typos(
     return df[mask].copy()
 
 
+def _load_raw_table(data: pd.DataFrame | str | Path) -> pd.DataFrame:
+    """Load a DataFrame or CSV/TSV/Parquet file."""
+    if not isinstance(data, (str, Path)):
+        return data.copy()
+    path = Path(data)
+    name_lower = path.name.lower()
+    if name_lower.endswith((".parquet", ".pq")):
+        return pd.read_parquet(path)
+    sep = "\t" if name_lower.endswith((".tsv", ".tsv.gz")) else ","
+    return pd.read_csv(path, sep=sep, dtype=str, low_memory=False)
+
+
+def _match_alias_column(columns: Sequence[str], candidates: Sequence[str]) -> str | None:
+    """Return the first matching column name (exact first, then case-insensitive)."""
+    col_set = set(columns)
+    for cand in candidates:
+        if cand in col_set:
+            return cand
+    lower_map = {c.lower(): c for c in columns}
+    for cand in candidates:
+        if cand.lower() in lower_map:
+            return lower_map[cand.lower()]
+    return None
+
+
 def _normalize_observation_df(data: pd.DataFrame | str | Path) -> pd.DataFrame:
-    """Load and normalize long-format surveillance counts into [date, fips, variant, weight]."""
-    if isinstance(data, (str, Path)):
-        df = pd.read_csv(
-            data,
-            dtype={"fips": str},
-            low_memory=False,
-        )
-    else:
-        df = data.copy()
+    """Load and normalize long-format surveillance counts into [date, fips, variant, weight].
 
-    col_map: dict[str, str] = {}
-    if "lineage" in df.columns and "variant" not in df.columns:
-        col_map["lineage"] = "variant"
-    if "lineage_count" in df.columns and "weight" not in df.columns:
-        col_map["lineage_count"] = "weight"
-    if col_map:
-        df = df.rename(columns=col_map)
+    Location (`fips` / `location` / `division` / `country`) is optional: if no location column
+    is present, all rows are assigned to a single pooled `"ALL"` bucket.
+    """
+    df = _load_raw_table(data)
 
-    required = {"date", "fips", "variant", "weight"}
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(f"Input data missing required columns: {sorted(missing)}")
+    date_col = _match_alias_column(df.columns, ("date", "collection_date", "week"))
+    var_col = _match_alias_column(
+        df.columns,
+        ("variant", "lineage", "pangoLineage", "nextcladePangoLineage", "pango_lineage"),
+    )
+    weight_col = _match_alias_column(
+        df.columns,
+        ("weight", "lineage_count", "count", "sequences", "abundance"),
+    )
+    loc_col = _match_alias_column(
+        df.columns,
+        ("fips", "location", "division", "country", "region", "state"),
+    )
+
+    missing_roles: list[str] = []
+    if date_col is None:
+        missing_roles.append("date (e.g. 'date' or 'collection_date')")
+    if var_col is None:
+        missing_roles.append("lineage (e.g. 'lineage', 'variant', or 'pangoLineage')")
+    if weight_col is None:
+        missing_roles.append("count (e.g. 'lineage_count', 'count', or 'weight')")
+    if missing_roles:
+        raise ValueError(f"Input data missing required column(s): {', '.join(missing_roles)}")
+
+    rename_map: dict[str, str] = {}
+    if date_col != "date":
+        rename_map[date_col] = "date"
+    if var_col != "variant":
+        rename_map[var_col] = "variant"
+    if weight_col != "weight":
+        rename_map[weight_col] = "weight"
+    if loc_col is not None and loc_col != "fips":
+        rename_map[loc_col] = "fips"
+    if rename_map:
+        df = df.rename(columns=rename_map)
+
+    if "fips" not in df.columns:
+        df = df.assign(fips="ALL")
 
     df = df[["date", "fips", "variant", "weight"]].dropna(subset=["date", "variant"])
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df = df.dropna(subset=["date"])
-    df["fips"] = df["fips"].astype(str).str.strip()
+    df["fips"] = df["fips"].fillna("ALL").astype(str).str.strip()
+    df.loc[df["fips"].isin(["", "nan", "None"]), "fips"] = "ALL"
     df["variant"] = df["variant"].astype(str).str.strip()
     df["weight"] = pd.to_numeric(df["weight"], errors="coerce").fillna(0.0)
-    df = df[(df["weight"] > 0) & (~df["variant"].isin(["", "Other", "other", "Unassigned"]))]
+    ignored_labels = {"", "Other", "other", "Unassigned", "unassigned", "nan", "None"}
+    df = df[(df["weight"] > 0) & (~df["variant"].isin(ignored_labels))]
     return df
+
+
+def fold_counts_to_watchlist(
+    data: pd.DataFrame | str | Path,
+    selected_variants: Sequence[str],
+    *,
+    aliasor: Aliasor | None = None,
+    alias_file: str | Path | None = None,
+    resolve_recombinants: bool = True,
+) -> pd.DataFrame:
+    """Fold a long-format lineage count table into `selected_variants` + `'other'` via tree NIA."""
+    df = _normalize_observation_df(data)
+    if df.empty:
+        return pd.DataFrame(columns=["date", "location", "lineage", "lineage_count"])
+
+    if aliasor is None:
+        aliasor = Aliasor(str(alias_file) if alias_file is not None else None)
+
+    selected_set = {str(v).strip() for v in selected_variants if str(v).strip() and v != "other"}
+    col_map: dict[str, str] = {}
+    for lin in df["variant"].unique().tolist():
+        if lin in selected_set:
+            col_map[lin] = lin
+            continue
+        visited: set[str] = {lin}
+        curr = lin
+        mapped = "other"
+        while curr != "":
+            parent = _resolve_parent(aliasor, curr, resolve_recombinants)
+            if parent in visited and parent != "":
+                break
+            if parent in selected_set:
+                mapped = parent
+                break
+            visited.add(parent)
+            curr = parent
+        col_map[lin] = mapped
+
+    folded = (
+        df.assign(lineage=df["variant"].map(col_map))
+        .groupby(["date", "fips", "lineage"], as_index=False)["weight"]
+        .sum()
+        .rename(columns={"fips": "location", "weight": "lineage_count"})
+        .sort_values(["location", "date", "lineage"])
+    )
+    folded["date"] = folded["date"].dt.strftime("%Y-%m-%d")
+    return folded
 
 
 def select_variant_list(
@@ -119,6 +216,7 @@ def select_variant_list(
     *,
     end_date: str | pd.Timestamp | None = None,
     window_weeks: int = 12,
+    location: str | Sequence[str] | None = None,
     fips_list: str | Sequence[str] | None = None,
     fallback_fips: str | None = "US",
     min_window_sequences: float = 150.0,
@@ -140,28 +238,32 @@ def select_variant_list(
     Parameters
     ----------
     data:
-        Long-format DataFrame or CSV path with columns `date`, `fips`, `lineage` (or `variant`),
-        and `lineage_count` (or `weight`).
+        Long-format DataFrame or CSV/TSV/Parquet path with date, lineage (`lineage`, `variant`,
+        or `pangoLineage`), count (`lineage_count`, `count`, or `weight`), and optional location
+        (`fips`, `location`, `division`, or `country`). If no location column is present, all rows
+        are pooled automatically.
     end_date:
         Inclusive end date (`YYYY-MM-DD`) of observations to consider. Defaults to max date in `data`.
     window_weeks:
         Trailing lookback window in weeks used for contour estimation (default: 12).
-    fips_list:
-        Comma-separated string or sequence of target FIPS codes (e.g., `"51"`, `["51", "24"]`, `"US"`).
-        If `None`, uses `"US"` if available, else pools all rows.
+    location / fips_list:
+        Comma-separated string or sequence of target location/FIPS codes (e.g., `"51"`, `["51", "24"]`,
+        `"US"`, `"Switzerland"`). If `None`, uses `"US"` if available, else pools all rows.
     fallback_fips:
-        Fallback FIPS code (default `"US"`) used if the requested `fips_list` has fewer than
-        `min_window_sequences` total sequences in the lookback window.
+        Fallback location code (default `"US"`, or `"ALL"` if `"US"` is absent) used when the
+        requested location has fewer than `min_window_sequences` total sequences in the window.
     max_variants:
         Maximum number of non-root Pango variants to return (default: 12).
     dynamic_sizing:
-        If True (default), uses `--max-size` with `slot_cost` so low-diversity waves return fewer
-        than `max_variants` variants rather than parking slots on minor noise lineages.
+        If True (default), uses dynamic right-sizing with `slot_cost` so low-diversity waves return
+        fewer than `max_variants` variants rather than parking slots on minor noise lineages.
     slot_cost:
         Dimensionless Behavior x Support threshold when `dynamic_sizing=True` (default: 0.004).
     weighting_mode:
         `"contour"` (default) or `"static"`.
     """
+    if fips_list is None and location is not None:
+        fips_list = location
     df = _normalize_observation_df(data)
     if df.empty:
         return VariantSelectionResult(variants=[], metadata={"reason": "empty_input_data"})
@@ -199,7 +301,8 @@ def select_variant_list(
             sub = sub_time[sub_time["fips"] != "US"].copy() if has_us_row else sub_time.copy()
         else:
             tokens = _expand_fips_tokens(fips_spec)
-            sub = sub_time[sub_time["fips"].isin(tokens)].copy()
+            tokens_lower = {t.lower() for t in tokens}
+            sub = sub_time[sub_time["fips"].str.lower().isin(tokens_lower)].copy()
         if filter_date_typos and not sub.empty:
             sub = filter_collection_date_typos(sub)
         return sub[(sub["date"] >= start_ts) & (sub["date"] < exclusive_end_ts)].copy()
